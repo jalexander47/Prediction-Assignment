@@ -1,0 +1,259 @@
+---
+title: "Machine Learning2"
+author: "Jared Smith"
+date: "2025-09-19"
+output: html_document
+---
+
+```{r}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  results = 'markup',
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 7,
+  fig.height = 4
+)
+
+library(caret)
+library(randomForest)
+library(dplyr)
+library(stringr)
+
+
+set.seed(12345)
+
+```
+
+1. Data Preparation
+
+```{r}
+cat(">>> Data prep starting...\n")
+
+train.raw <- read.csv("pml_project/pml-training.csv",
+                      na.strings = c("NA", "", "#DIV/0!"),
+                      stringsAsFactors = FALSE)
+test.raw  <- read.csv("pml_project/pml-testing.csv",
+                      na.strings = c("NA", "", "#DIV/0!"),
+                      stringsAsFactors = FALSE)
+
+# Ensure class is factor
+if("classe" %in% names(train.raw)) train.raw$classe <- as.factor(train.raw$classe)
+
+# Identify ID-like cols and columns with >95% NA
+id_patterns <- c("^X$", "user_name", "raw_timestamp_part", "cvtd_timestamp",
+                 "new_window", "num_window")
+id_cols <- names(train.raw)[str_detect(names(train.raw), paste(id_patterns, collapse = "|"))]
+
+na_pct <- sapply(train.raw, function(x) mean(is.na(x)))
+high_na_cols <- names(na_pct[na_pct > 0.95])
+
+drop_initial <- unique(c(id_cols, high_na_cols))
+
+train0 <- train.raw %>% select(-any_of(drop_initial))
+test0  <- test.raw  %>% select(-any_of(drop_initial))
+
+# Train/validation split (70/30)
+inTrain <- createDataPartition(train0$classe, p = 0.70, list = FALSE)
+training  <- train0[inTrain, ]
+validation <- train0[-inTrain, ]
+
+cat(">>> Data prep complete. Rows:", nrow(training), " predictors (incl response):", ncol(training), "\n")
+
+# free memory
+rm(train.raw, test.raw, train0)
+gc()
+
+```
+
+2. Preprocessing
+
+```{r}
+cat(">>> Preprocessing starting...\n")
+
+# A: Convert character columns 
+char_cols <- names(training)[sapply(training, is.character)]
+for (cname in char_cols) {
+  if (length(unique(training[[cname]])) <= 50) {
+    levs <- unique(c(
+      training[[cname]],
+      if (cname %in% names(validation)) validation[[cname]] else NULL,
+      if (cname %in% names(test0)) test0[[cname]] else NULL
+    ))
+    levs <- levs[!is.na(levs)]
+    training[[cname]] <- factor(training[[cname]], levels = levs)
+    if (cname %in% names(validation)) validation[[cname]] <- factor(validation[[cname]], levels = levs)
+    if (cname %in% names(test0)) test0[[cname]] <- factor(test0[[cname]], levels = levs)
+  }
+}
+
+# B: Remove near-zero variance predictors
+nzv <- nearZeroVar(training, saveMetrics = TRUE)
+nzv_cols <- rownames(nzv)[nzv$nzv]
+if (length(nzv_cols) > 0) {
+  training  <- training %>% select(-any_of(nzv_cols))
+  validation <- validation %>% select(-any_of(nzv_cols))
+  test0      <- test0 %>% select(-any_of(nzv_cols))
+}
+cat("  Removed", length(nzv_cols), "NZV cols\n")
+
+# C: Median impute numeric NAs 
+numericVars_logical <- sapply(training, is.numeric)
+numericCols <- names(training)[numericVars_logical]
+
+preProc <- tryCatch({
+
+  preProcess(training[, numericCols, drop = FALSE], method = "medianImpute")
+}, error = function(e) {
+  message("preProcess medianImpute failed (possible memory); falling back to manual medians: ", e$message)
+  NULL
+})
+
+if (!is.null(preProc)) {
+  training[, numericCols]   <- predict(preProc, training[, numericCols, drop = FALSE])
+  validation[, numericCols] <- predict(preProc, validation[, numericCols, drop = FALSE])
+  test0[, numericCols]      <- predict(preProc, test0[, numericCols, drop = FALSE])
+} else {
+  # manual median impute fallback
+  for (nm in numericCols) {
+    med <- median(training[[nm]], na.rm = TRUE)
+    if (is.na(med)) med <- 0
+    training[[nm]][is.na(training[[nm]])]   <- med
+    validation[[nm]][is.na(validation[[nm]])] <- med
+    test0[[nm]][is.na(test0[[nm]])]        <- med
+  }
+}
+cat("  Median imputation completed (method:", ifelse(is.null(preProc), "manual", "preProcess"), ")\n")
+
+# D: Remove numeric zero SD columns
+numericVars_logical <- sapply(training, is.numeric)
+numericCols <- names(training)[numericVars_logical]
+zeroSd <- sapply(training[, numericCols, drop = FALSE], function(x) sd(x, na.rm = TRUE) == 0)
+zeroSd_cols <- names(zeroSd)[zeroSd]
+if (length(zeroSd_cols) > 0) {
+  training  <- training %>% select(-any_of(zeroSd_cols))
+  validation <- validation %>% select(-any_of(zeroSd_cols))
+  test0      <- test0 %>% select(-any_of(zeroSd_cols))
+}
+cat("  Removed", length(zeroSd_cols), "zero-SD numeric cols\n")
+
+# E: Remove highly correlated numeric predictors (findCorrelation)
+numericVars_logical <- sapply(training, is.numeric)
+numericCols <- names(training)[numericVars_logical]
+highCorr_cols <- character(0)
+if (length(numericCols) > 1) {
+  # correlation matrix over numeric predictors only
+  descrCor <- cor(training[, numericCols], use = "pairwise.complete.obs")
+  highCorrIdx <- findCorrelation(descrCor, cutoff = 0.95)
+  if (length(highCorrIdx) > 0) {
+    highCorr_cols <- colnames(descrCor)[highCorrIdx]
+    training  <- training %>% select(-any_of(highCorr_cols))
+    validation <- validation %>% select(-any_of(highCorr_cols))
+    test0      <- test0 %>% select(-any_of(highCorr_cols))
+  }
+  rm(descrCor)
+  gc()
+}
+cat("  Removed", length(highCorr_cols), "highly-correlated cols\n")
+
+# F: Prepare predictor list
+predictorCols <- setdiff(names(training), "classe")
+cat(">>> Preprocessing complete. Predictors:", length(predictorCols), "\n")
+
+# Save metadata for reproducibility
+removed_metadata <- list(
+  nzv_cols = nzv_cols,
+  zeroSd_cols = zeroSd_cols,
+  highCorr_cols = highCorr_cols
+)
+
+```
+3. Train Random Forest
+
+```{r}
+cat(">>> Training randomForest (console-parity)...\n")
+
+
+rfFit <- randomForest(
+  formula = classe ~ .,
+  data = training[, c(predictorCols, "classe")],
+  ntree = 100,
+  importance = TRUE
+)
+
+print(rfFit)
+cat(">>> Random forest trained.\n")
+
+
+
+
+```
+
+4. Validation
+
+```{r}
+cat(">>> Validation starting...\n")
+
+
+validation$classe <- factor(validation$classe, levels = levels(rfFit$y))
+
+validationClean <- validation[, predictorCols, drop = FALSE]
+predVal <- predict(rfFit, newdata = validationClean)
+
+confMat <- confusionMatrix(predVal, validation$classe)
+cat("Validation Accuracy:", round(confMat$overall["Accuracy"], 4), "\n")
+print(confMat)
+
+cat(">>> Validation complete.\n")
+
+```
+
+5. Feature Importance (top 10)
+
+```{r}
+cat(">>> Feature importance (top 10)...\n")
+imp <- importance(rfFit)
+impDf <- data.frame(Feature = rownames(imp), MeanDecreaseGini = imp[, "MeanDecreaseGini"])
+impDf <- impDf[order(-impDf$MeanDecreaseGini), ]
+knitr::kable(head(impDf, 10), caption = "Top 10 features by MeanDecreaseGini")
+
+```
+
+6. Predict on Test Set & Exports
+
+```{r}
+cat(">>> Predicting test set and saving outputs...\n")
+
+# Make sure test0 has same predictor columns
+test_clean <- test0[, predictorCols, drop = FALSE]
+testPred <- predict(rfFit, newdata = test_clean)
+
+# Save predictions CSV (all rows)
+pred_df <- data.frame(Id = seq_len(length(testPred)), Prediction = testPred)
+write.csv(pred_df, file = "pml_test_predictions.csv", row.names = FALSE)
+cat("  Test predictions saved: pml_test_predictions.csv\n")
+
+# Save model / preProc / metadata
+saveRDS(rfFit, file = "rfFit_trained_model.rds")
+cat("  Model saved: rfFit_trained_model.rds\n")
+if (!is.null(preProc)) saveRDS(preProc, file = "preProc_medianImpute.rds")
+saveRDS(removed_metadata, file = "removed_columns_metadata.rds")
+cat("  Preproc/metadata saved.\n")
+
+# Show first 10 predictions
+cat(">>> First 10 test set predictions:\n")
+knitr::kable(head(pred_df, 10))
+
+
+```
+
+Cleanup
+
+```{r}
+# remove large objects and run GC to free memory
+try(rm(training, validation, test0, rfFit), silent = TRUE)
+gc()
+cat(">>> Cleanup done.\n")
+
+```
+
